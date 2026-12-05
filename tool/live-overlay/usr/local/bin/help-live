@@ -1,0 +1,43 @@
+#!/bin/sh
+# Short offline help for the HellCake15 live console.
+cat <<'EOF'
+
+HellCake15 Live - quick help
+============================
+
+WHAT IT DOES
+  Resets the password of any local Windows account (administrator or
+  standard user) by editing the SAM registry hive with chntpw. The new
+  password is empty; Windows asks to set a new one at the next login.
+
+WHAT YOU NEED
+  * The Windows disk must be fully shut down. Fast Startup and hibernation
+    leave the NTFS volume "dirty". Shut Windows down with Shift held, or
+    disable Fast Startup, then boot this medium.
+  * BitLocker volumes must be unlocked/decrypted first.
+  * Only local SAM accounts can be reset, not Microsoft online accounts.
+
+RECOMMENDED FLOW
+  1. Run option [1] in the menu (C# tool). It finds NTFS partitions,
+     mounts them read-only for scanning, shows the accounts with RID,
+     role and state, and clears the password you select.
+  2. If the volume is hibernated, the C# tool offers to delete
+     hiberfil.sys (your suspended Windows session is lost).
+
+SHELL FALLBACK
+  Option [2] (winpass-unlock) does the same with a pure POSIX shell
+  script. On a hibernated volume it only lists the accounts and never
+  deletes hiberfil.sys.
+
+USEFUL COMMANDS
+  lsblk                  show disks and partitions
+  sudo umount /dev/sdX1  unmount a partition if you mounted it manually
+  dmesg | less           kernel log (GPU / disk problems)
+  hellcake15             return to this menu
+
+NVIDIA / GRAPHICS
+  The image boots a plain text console. If the screen stays black on a
+  very new GPU, reboot and choose the "safe graphics (NVIDIA)" boot entry;
+  it adds nomodeset and uses the firmware framebuffer.
+
+EOF

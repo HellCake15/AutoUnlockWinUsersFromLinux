@@ -1,293 +1,489 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
+﻿using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
-using System.Threading;
 
-namespace Program
+namespace Program;
+
+internal static class Program
 {
-    class Program
+    private sealed record SamUser(string Rid, string Username, bool IsAdmin, bool IsLocked);
+
+    private static readonly string[] RequiredTools = ["mount", "umount", "ntfs-3g", "chntpw"];
+
+    // Absolute paths to the external tools. Resolving them once, at startup,
+    // matters: the published program is itself called `chntpw`, and .NET
+    // resolves a relative FileName against the running apphost before PATH,
+    // so a bare "chntpw" would recursively start this program instead of the
+    // system tool. That filled /tmp with win-sam-* folders and hung the
+    // machine. See FindExecutable below.
+    private static readonly Dictionary<string, string> ToolPaths = new(StringComparer.Ordinal);
+
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint GetEffectiveUid();
+
+    private static int Main()
     {
-        class SamUser
+        if (!OperatingSystem.IsLinux())
         {
-            public string RID { get; set; } = string.Empty;
-            public string Username { get; set; } = string.Empty;
-            public bool IsAdmin { get; set; }
-            public bool IsLocked { get; set; }
+            Console.Error.WriteLine("This tool is supported on Linux only.");
+            return 1;
         }
 
-        static void Main()
+        var missing = new List<string>();
+        foreach (var tool in RequiredTools)
         {
-            Console.WriteLine("Checking and installing ntfs-3g and chntpw packages...");
-            var (pacmanOutput, pacmanExitCode) = RunCommand("sudo", "pacman -Sy --noconfirm --needed ntfs-3g chntpw");
+            var path = FindExecutable(tool);
+            if (path is null)
+                missing.Add(tool);
+            else
+                ToolPaths[tool] = path;
+        }
 
-            if (pacmanExitCode != 0)
-            {
-                Console.WriteLine($"Error installing packages (exit code {pacmanExitCode}):\n{pacmanOutput}");
-                return;
-            }
+        foreach (var optional in new[] { "lsblk", "sudo" })
+        {
+            if (FindExecutable(optional) is { } path)
+                ToolPaths[optional] = path;
+        }
 
-            string mountPoint = "/mnt";
+        if (missing.Count > 0)
+        {
+            Console.Error.WriteLine($"Missing required tools: {string.Join(", ", missing)}");
+            Console.Error.WriteLine(GetDependencyInstructions(missing));
+            return 1;
+        }
 
-            Console.WriteLine("\nSearching for all unmounted NTFS partitions...");
-            var (lsblkOutput, _) = RunCommand("lsblk", "-r -n -o PATH,FSTYPE,MOUNTPOINT");
+        if (!IsRoot() && !ToolPaths.ContainsKey("sudo"))
+        {
+            Console.Error.WriteLine("Run this program as root (sudo is not installed). It needs raw disk access to edit the Windows SAM hive.");
+            return 1;
+        }
 
-            List<string> ntfsPartitions = new List<string>();
+        var mountPoint = Path.Combine(Path.GetTempPath(), $"win-sam-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(mountPoint);
+        string? mountedPartition = null;
 
-            foreach (var line in lsblkOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        try
+        {
+            var partitions = FindUnmountedNtfsPartitions();
 
-                // Pick only unmounted NTFS partitions
-                if (parts.Length == 2 && parts[1].Equals("ntfs", StringComparison.OrdinalIgnoreCase))
-                {
-                    ntfsPartitions.Add(parts[0]);
-                }
-            }
-
-            if (ntfsPartitions.Count == 0)
+            if (partitions.Length == 0)
             {
                 Console.WriteLine("No unmounted NTFS partitions found.");
-                return;
+                Console.WriteLine("If the Windows disk is already mounted, unmount it first (for example with `sudo umount /run/media/<user>/<label>`) and run this program again.");
+                return 0;
             }
 
-            Console.WriteLine($"Found NTFS partitions to check: {ntfsPartitions.Count} ({string.Join(", ", ntfsPartitions)})");
+            Console.WriteLine($"Found unmounted NTFS partitions: {string.Join(", ", partitions)}");
+            string? windowsPartition = null;
 
-            string? foundWindowsPartition = null;
-
-            foreach (var partition in ntfsPartitions)
+            foreach (var partition in partitions)
             {
-                Console.WriteLine($"\n--- Checking partition {partition} ---");
-
-                var (roOutput, roExitCode) = RunCommand("sudo", $"mount -o ro {partition} {mountPoint}");
-
-                if (roExitCode != 0)
+                Console.WriteLine($"\nChecking {partition}...");
+                var mountResult = Run(ToolPath("mount"), ["-t", "ntfs-3g", "-o", "ro", partition, mountPoint], privileged: true);
+                if (mountResult.ExitCode != 0)
                 {
-                    RunCommand("sudo", $"ntfsfix -d {partition}");
-                    (roOutput, roExitCode) = RunCommand("sudo", $"mount -o ro {partition} {mountPoint}");
-
-                    if (roExitCode != 0)
-                    {
-                        Console.WriteLine($"Failed to open {partition}: {roOutput}. Skipping...");
-                        continue;
-                    }
+                    Console.WriteLine($"Read-only mount failed: {mountResult.Output}");
+                    continue;
                 }
 
+                mountedPartition = partition;
                 if (IsWindowsSystemPartition(mountPoint))
                 {
-                    Console.WriteLine($"[+] Great! Windows installation found on {partition}!");
-                    RunCommand("sudo", $"umount -lf {mountPoint}");
-                    foundWindowsPartition = partition;
+                    windowsPartition = partition;
+                    Console.WriteLine($"Windows installation found on {partition}.");
+                    Unmount(mountPoint);
+                    mountedPartition = null;
                     break;
                 }
-                else
-                {
-                    Console.WriteLine($"[-] No Windows/System32 directories on {partition}. Searching next...");
-                    RunCommand("sudo", $"umount -lf {mountPoint}");
-                }
+
+                Unmount(mountPoint);
+                mountedPartition = null;
             }
 
-            if (foundWindowsPartition == null)
+            if (windowsPartition is null)
             {
-                Console.WriteLine("\nNo Windows installation found on any of the NTFS partitions.");
-                return;
+                Console.WriteLine("No Windows installation was found on the unmounted NTFS partitions.");
+                return 1;
             }
 
-            // Mount the partition as read-write (clear the dirty volume flag via ntfsfix -d first in case of Fast Startup)
-            Console.WriteLine($"\nPreparing and mounting system partition {foundWindowsPartition} in RW mode...");
-            RunCommand("sudo", $"ntfsfix -d {foundWindowsPartition}");
-
-            var (mountOutput, mountExitCode) = RunCommand("sudo", $"mount -o rw {foundWindowsPartition} {mountPoint}");
-
-            if (mountExitCode != 0)
+            Console.WriteLine($"\nMounting {windowsPartition} read-write...");
+            mountedPartition = windowsPartition;
+            var rwResult = Run(ToolPath("mount"), ["-t", "ntfs-3g", "-o", "rw", windowsPartition, mountPoint], privileged: true);
+            if (rwResult.ExitCode != 0)
             {
-                // Fallback using ntfs-3g with hibernation file removal
-                (mountOutput, mountExitCode) = RunCommand("sudo", $"mount -t ntfs-3g -o remove_hiberfile,rw {foundWindowsPartition} {mountPoint}");
-                if (mountExitCode != 0)
+                // A hibernated or fast-started volume is flagged dirty. Windows
+                // keeps its suspended session in hiberfil.sys, and ntfs-3g will
+                // (depending on version) refuse the mount or silently mount it
+                // read-only, which makes chntpw fail later. Both cases are
+                // handled here instead of in the middle of the user flow.
+                Console.WriteLine(rwResult.Output);
+                ConsoleWriteVerbatim(FindHibernationFile(mountPoint));
+
+                Console.Write("Windows is hibernated or was shut down with Fast Startup.\n" +
+                              "Fixing this deletes hiberfil.sys and discards the suspended Windows session.\n" +
+                              "Type 'yes' to continue (or 'skip' to try editing the SAM directly, which usually fails): ");
+                var answer = Console.ReadLine()?.Trim();
+                if (string.Equals(answer, "skip", StringComparison.OrdinalIgnoreCase))
                 {
-                    Console.WriteLine($"Error mounting partition (exit code {mountExitCode}):\n{mountOutput}");
-                    return;
+                    Console.WriteLine("Continuing without clearing the hibernation file.");
                 }
-            }
-
-            Console.WriteLine($"SUCCESS! Windows drive ({foundWindowsPartition}) mounted at {mountPoint}");
-
-            try
-            {
-                string? samPath = FindSamFilePath(mountPoint);
-                if (samPath == null)
+                else if (string.Equals(answer, "yes", StringComparison.OrdinalIgnoreCase))
                 {
-                    Console.WriteLine("Error: SAM file not found!");
-                    return;
-                }
-
-                // 1. Get the list of all users
-                var listResult = RunCommand("sudo", $"chntpw -l \"{samPath}\"");
-                var allUsers = ParseUser(listResult.Output);
-
-                if (allUsers.Count == 0)
-                {
-                    Console.WriteLine("No users found in the SAM file.");
-                    Console.WriteLine(listResult.Output);
-                    return;
-                }
-
-                Console.WriteLine("\nFound Windows user accounts:");
-                for (int i = 0; i < allUsers.Count; i++)
-                {
-                    string role = allUsers[i].IsAdmin ? "[ADMIN]" : "[USER]";
-                    string status = allUsers[i].IsLocked ? "[Disabled/Locked]" : "[Active]";
-                    Console.WriteLine($"{i + 1}. {allUsers[i].Username} (RID: {allUsers[i].RID}) {role} {status}");
-                }
-
-                Console.Write("\nEnter the number of the user whose password you want to reset: ");
-                if (!int.TryParse(Console.ReadLine(), out int choice) || choice < 1 || choice > allUsers.Count)
-                {
-                    Console.WriteLine("Invalid input. Exiting program.");
-                    return;
-                }
-
-                SamUser selectedUser = allUsers[choice - 1];
-                Console.WriteLine($"\nProcessing account: {selectedUser.Username} (RID: 0x{selectedUser.RID})...");
-
-                // 2. Build commands for the -u 0xRID flag
-                string commands = "";
-
-                if (selectedUser.IsLocked)
-                {
-                    Console.WriteLine("-> Account is disabled/locked. Enabling it (command 2)...");
-                    commands += "2\n";
-                }
-
-                Console.WriteLine("-> Clearing password (command 1) and saving changes (q -> y)...");
-                commands += "1\nq\ny\n";
-
-                // Run with -u 0xRID so non-ASCII characters in usernames don't cause issues
-                var resetResult = RunCommand("sudo", $"chntpw -u 0x{selectedUser.RID} \"{samPath}\"", commands);
-
-                if (resetResult.Output.Contains("<SAM> - OK") || resetResult.Output.Contains("Password cleared"))
-                {
-                    Console.WriteLine($"\n[DONE] Password for user {selectedUser.Username} has been successfully reset!");
-                }
-                else
-                {
-                    Console.WriteLine($"\nFailed to reset password. chntpw output:\n{resetResult.Output}");
-                }
-            }
-            finally
-            {
-                Console.WriteLine("\nSyncing disk and unmounting...");
-                RunCommand("sync", "");
-                RunCommand("sudo", $"umount {mountPoint}");
-                Console.WriteLine("Drive safely unmounted.");
-            }
-        }
-
-        static List<SamUser> ParseUser(string chntpwOutput)
-        {
-            var list = new List<SamUser>();
-            var regex = new Regex(@"^\|\s*([0-9a-fA-F]+)\s*\|\s*(.+?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|", RegexOptions.Multiline);
-
-            foreach (Match match in regex.Matches(chntpwOutput))
-            {
-                list.Add(new SamUser
-                {
-                    RID = match.Groups[1].Value.Trim(),
-                    Username = match.Groups[2].Value.Trim(),
-                    IsAdmin = match.Groups[3].Value.Contains("ADMIN"),
-                    IsLocked = match.Groups[4].Value.Contains("dis/lock")
-                });
-            }
-
-            return list;
-        }
-
-        static string? FindSamFilePath(string rootPath)
-        {
-            string? winDir = FindDirCaseInsensitive(rootPath, "Windows");
-            if (winDir == null) return null;
-
-            string? sys32Dir = FindDirCaseInsensitive(winDir, "System32");
-            if (sys32Dir == null) return null;
-
-            string? configDir = FindDirCaseInsensitive(sys32Dir, "config");
-            if (configDir == null) return null;
-
-            return Directory.GetFiles(configDir)
-                .FirstOrDefault(f => string.Equals(Path.GetFileName(f), "SAM", StringComparison.OrdinalIgnoreCase));
-        }
-
-        static bool IsWindowsSystemPartition(string rootPath)
-        {
-            try
-            {
-                string? winDir = FindDirCaseInsensitive(rootPath, "Windows");
-                string? usersDir = FindDirCaseInsensitive(rootPath, "Users");
-
-                if (winDir == null || usersDir == null)
-                    return false;
-
-                string? sys32Dir = FindDirCaseInsensitive(winDir, "System32");
-                if (sys32Dir == null)
-                    return false;
-
-                string? configDir = FindDirCaseInsensitive(sys32Dir, "config");
-                return configDir != null;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        static string? FindDirCaseInsensitive(string parentDir, string targetFolderName)
-        {
-            if (!Directory.Exists(parentDir))
-                return null;
-
-            return Directory.GetDirectories(parentDir)
-                .FirstOrDefault(d => string.Equals(Path.GetFileName(d), targetFolderName, StringComparison.OrdinalIgnoreCase));
-        }
-
-        static (string Output, int ExitCode) RunCommand(string command, string arguments, string? input = null)
-        {
-            try
-            {
-                using var process = new Process
-                {
-                    StartInfo = new ProcessStartInfo
+                    var hibernationResult = Run(ToolPath("mount"), ["-t", "ntfs-3g", "-o", "rw,remove_hiberfile", windowsPartition, mountPoint], privileged: true);
+                    if (hibernationResult.ExitCode != 0)
                     {
-                        FileName = command,
-                        Arguments = arguments,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        RedirectStandardInput = input != null,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
+                        Console.Error.WriteLine($"Mount failed, including the hibernation-file recovery attempt:\n{hibernationResult.Output}");
+                        return 1;
                     }
-                };
 
-                process.Start();
-
-                if (input != null)
-                {
-                    process.StandardInput.Write(input);
-                    process.StandardInput.Close();
+                    // Verify that the mount is really read-write; ntfs-3g can
+                    // downgrade a dirty volume to read-only without an error.
+                    var writable = CanWrite(mountPoint);
+                    if (!writable)
+                    {
+                        Console.Error.WriteLine("The volume is still mounted read-only; the SAM hive cannot be saved.");
+                        Console.Error.WriteLine("Shut Windows down completely and try again.");
+                        return 1;
+                    }
+                    Console.WriteLine("Hibernation file removed, volume mounted read-write.");
                 }
-
-                string output = process.StandardOutput.ReadToEnd();
-                string error = process.StandardError.ReadToEnd();
-                process.WaitForExit();
-
-                string resultText = string.IsNullOrWhiteSpace(error) ? output : $"{output}\n{error}";
-                return (resultText.Trim(), process.ExitCode);
+                else
+                {
+                    Console.WriteLine("Cancelled. Shut Windows down fully (Shift + Shut down) and run again.");
+                    return 1;
+                }
             }
-            catch (Exception ex)
+            mountedPartition = windowsPartition;
+
+            var samPath = FindSamFilePath(mountPoint);
+            if (samPath is null)
             {
-                return ($"Exception: {ex.Message}", -1);
+                Console.Error.WriteLine("Windows SAM hive was not found.");
+                return 1;
             }
+
+            var listResult = Run(ToolPath("chntpw"), ["-l", samPath], privileged: true);
+            if (listResult.ExitCode != 0)
+                Console.WriteLine($"chntpw returned exit code {listResult.ExitCode}; attempting to parse its output anyway.\n{listResult.Output}");
+
+            var users = ParseUsers(listResult.Output);
+            if (users.Count == 0)
+            {
+                Console.Error.WriteLine("No local accounts could be parsed from the SAM listing.");
+                return 1;
+            }
+
+            Console.WriteLine("\nLocal accounts:");
+            for (var index = 0; index < users.Count; index++)
+            {
+                var user = users[index];
+                Console.WriteLine($"{index + 1}. {user.Username} (RID 0x{user.Rid}) {(user.IsAdmin ? "[ADMIN]" : "[STANDARD USER]")} {(user.IsLocked ? "[disabled/locked]" : "[active]")}");
+            }
+
+            Console.Write("Select the account whose password should be cleared: ");
+            if (!int.TryParse(Console.ReadLine(), out var choice) || choice < 1 || choice > users.Count)
+            {
+                Console.Error.WriteLine("Invalid selection.");
+                return 1;
+            }
+
+            var selected = users[choice - 1];
+            Console.WriteLine($"Clearing password for {selected.Username} (RID 0x{selected.Rid}). This works for standard accounts as well as administrators.");
+            var resetResult = Run(ToolPath("chntpw"), ["-u", $"0x{selected.Rid}", samPath], "1\nq\ny\n", privileged: true);
+            if (resetResult.Output.Contains("Password cleared", StringComparison.OrdinalIgnoreCase)
+                || resetResult.Output.Contains("<SAM> - OK", StringComparison.OrdinalIgnoreCase)
+                || resetResult.Output.Contains("SAM - OK", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"Password cleared for {selected.Username}.");
+                return 0;
+            }
+
+            Console.Error.WriteLine($"Could not confirm the SAM update. chntpw output:\n{resetResult.Output}");
+            return 1;
         }
+        finally
+        {
+            if (mountedPartition is not null)
+                Unmount(mountPoint);
+
+            try { Directory.Delete(mountPoint); } catch { }
+        }
+    }
+
+    private static void ConsoleWriteVerbatim(string? text)
+    {
+        if (!string.IsNullOrWhiteSpace(text))
+            Console.WriteLine(text);
+    }
+
+    private static string? FindHibernationFile(string mountPoint)
+    {
+        try
+        {
+            return Directory.GetFiles(mountPoint, "hiberfil.sys").FirstOrDefault();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ntfs-3g mounts a dirty (hibernated / fast-started) volume read-only in
+    // some versions without reporting an error, so the mount result alone is
+    // not proof that the SAM hive can be written.
+    private static bool CanWrite(string mountPoint)
+    {
+        var probe = Path.Combine(mountPoint, $".sam-write-test-{Guid.NewGuid():N}");
+        try
+        {
+            File.WriteAllText(probe, string.Empty);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            try { File.Delete(probe); } catch { }
+        }
+    }
+
+    private static string[] FindUnmountedNtfsPartitions()
+    {
+        if (ToolPaths.TryGetValue("lsblk", out var lsblk))
+        {
+            var result = Run(lsblk, ["-rpn", "-o", "PATH,FSTYPE,MOUNTPOINT"]);
+            if (result.ExitCode == 0)
+            {
+                return result.Output
+                    .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(line => line.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries))
+                    .Where(parts => parts.Length >= 2 && parts[1].Equals("ntfs", StringComparison.OrdinalIgnoreCase)
+                        && (parts.Length == 2 || string.IsNullOrWhiteSpace(parts[2])))
+                    .Select(parts => parts[0])
+                    .ToArray();
+            }
+
+            Console.WriteLine($"lsblk failed ({result.Output}), falling back to /sys/block.");
+        }
+
+        // Fallback for systems without util-linux's lsblk: walk /sys/block.
+        // File system type is not checked here; mounting with -t ntfs-3g
+        // rejects anything that is not NTFS on its own.
+        var candidates = new List<string>();
+        const string blockRoot = "/sys/block";
+        if (!Directory.Exists(blockRoot))
+            return [];
+
+        foreach (var disk in Directory.GetDirectories(blockRoot))
+        {
+            var name = Path.GetFileName(disk);
+            if (name.StartsWith("loop", StringComparison.Ordinal) || name.StartsWith("ram", StringComparison.Ordinal)
+                || name.StartsWith("sr", StringComparison.Ordinal) || name.StartsWith("dm-", StringComparison.Ordinal)
+                || name.StartsWith("md", StringComparison.Ordinal) || name.StartsWith("zram", StringComparison.Ordinal)
+                || name.StartsWith("nbd", StringComparison.Ordinal))
+                continue;
+
+            // Only subdirectories containing a "partition" attribute are
+            // real partitions; the rest (power, queue, mq, ...) is sysfs
+            // bookkeeping and must not be treated as a block device.
+            var partitions = Directory.GetDirectories(disk)
+                .Where(d => File.Exists(Path.Combine(d, "partition")))
+                .Select(d => $"/dev/{Path.GetFileName(d)}")
+                .ToArray();
+
+            if (partitions.Length == 0)
+                candidates.Add($"/dev/{name}");
+            else
+                candidates.AddRange(partitions);
+        }
+
+        return candidates.Where(IsNotMounted).ToArray();
+    }
+
+    private static bool IsNotMounted(string device)
+    {
+        try
+        {
+            if (!File.Exists("/proc/self/mounts"))
+                return true;
+            var canonical = new FileInfo(device).ResolveLinkTarget(true)?.FullName ?? device;
+            return !File.ReadAllLines("/proc/self/mounts")
+                .Select(line => line.Split(' ')[0])
+                .Any(source => source.Equals(device, StringComparison.Ordinal) || source.Equals(canonical, StringComparison.Ordinal));
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static List<SamUser> ParseUsers(string output)
+    {
+        var users = new List<SamUser>();
+        var row = new Regex(@"^\|\s*([0-9a-fA-F]+)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|", RegexOptions.Multiline);
+        foreach (Match match in row.Matches(output))
+        {
+            var username = match.Groups[2].Value.Trim();
+            if (username.Length == 0 || username.Equals("Username", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            users.Add(new SamUser(
+                match.Groups[1].Value.Trim(),
+                username,
+                match.Groups[3].Value.Contains("ADMIN", StringComparison.OrdinalIgnoreCase),
+                match.Groups[4].Value.Contains("dis/lock", StringComparison.OrdinalIgnoreCase)));
+        }
+
+        return users;
+    }
+
+    private static string? FindSamFilePath(string rootPath)
+    {
+        var windows = FindDirectory(rootPath, "Windows");
+        var system32 = windows is null ? null : FindDirectory(windows, "System32");
+        var config = system32 is null ? null : FindDirectory(system32, "config");
+        return config is null
+            ? null
+            : Directory.GetFiles(config).FirstOrDefault(path => Path.GetFileName(path).Equals("SAM", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsWindowsSystemPartition(string rootPath)
+    {
+        var windows = FindDirectory(rootPath, "Windows");
+        var users = FindDirectory(rootPath, "Users");
+        var system32 = windows is null ? null : FindDirectory(windows, "System32");
+        var config = system32 is null ? null : FindDirectory(system32, "config");
+        return users is not null && config is not null;
+    }
+
+    private static string? FindDirectory(string parent, string name)
+    {
+        if (!Directory.Exists(parent))
+            return null;
+
+        try
+        {
+            return Directory.GetDirectories(parent).FirstOrDefault(path => Path.GetFileName(path).Equals(name, StringComparison.OrdinalIgnoreCase));
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static (string Output, int ExitCode) Run(string command, IReadOnlyList<string> arguments, string? input = null, bool privileged = false)
+    {
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = privileged && !IsRoot() ? ToolPath("sudo") : command,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = input is not null,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            if (privileged && !IsRoot())
+                startInfo.ArgumentList.Add(command);
+            foreach (var argument in arguments)
+                startInfo.ArgumentList.Add(argument);
+
+            using var process = new Process { StartInfo = startInfo };
+            process.Start();
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            if (input is not null)
+            {
+                process.StandardInput.Write(input);
+                process.StandardInput.Close();
+            }
+            process.WaitForExit();
+            Task.WaitAll(stdout, stderr);
+            return ($"{stdout.Result}{(string.IsNullOrWhiteSpace(stderr.Result) ? string.Empty : $"\n{stderr.Result}")}".Trim(), process.ExitCode);
+        }
+        catch (Exception exception)
+        {
+            return ($"Could not run {command}: {exception.Message}", -1);
+        }
+    }
+
+    private static void Unmount(string mountPoint)
+    {
+        var result = Run(ToolPath("umount"), [mountPoint], privileged: true);
+        if (result.ExitCode != 0)
+            Console.Error.WriteLine($"Warning: could not unmount {mountPoint}: {result.Output}");
+    }
+
+    private static string ToolPath(string tool) =>
+        ToolPaths.TryGetValue(tool, out var path) ? path : tool;
+
+    private static bool IsRoot() => GetEffectiveUid() == 0;
+
+    // Finds an executable on PATH, but never returns this program itself. The
+    // published binary is also called `chntpw`, and .NET resolves a relative
+    // ProcessStartInfo.FileName against the running apphost before PATH, so
+    // the naive lookup started this program recursively instead of chntpw.
+    private static string? FindExecutable(string command)
+    {
+        if (Path.IsPathRooted(command))
+            return File.Exists(command) ? command : null;
+
+        var currentExecutable = Environment.ProcessPath;
+        var directories = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .ToList();
+
+        // A minimal PATH (systemd services, sudo with a short secure_path)
+        // may not contain the sbin directories, where chntpw and ntfs-3g
+        // usually live. Check the standard locations as a fallback.
+        foreach (var known in new[] { "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin" })
+        {
+            if (!directories.Contains(known, StringComparer.Ordinal))
+                directories.Add(known);
+        }
+
+        foreach (var directory in directories)
+        {
+            var candidate = Path.Combine(directory, command);
+            if (!File.Exists(candidate))
+                continue;
+
+            var resolved = ResolvePath(candidate);
+            if (currentExecutable is not null
+                && string.Equals(resolved, ResolvePath(currentExecutable), StringComparison.Ordinal))
+                continue;
+
+            return resolved;
+        }
+
+        return null;
+    }
+
+    private static string ResolvePath(string path)
+    {
+        try
+        {
+            return new FileInfo(path).ResolveLinkTarget(returnFinalTarget: true)?.FullName
+                ?? Path.GetFullPath(path);
+        }
+        catch
+        {
+            return Path.GetFullPath(path);
+        }
+    }
+
+    private static string GetDependencyInstructions(IEnumerable<string> missing)
+    {
+        var tools = string.Join(" ", missing);
+        if (FindExecutable("apt-get") is not null) return $"Install them with: sudo apt-get update && sudo apt-get install ntfs-3g chntpw util-linux";
+        if (FindExecutable("dnf") is not null) return $"Install them with: sudo dnf install ntfs-3g chntpw util-linux";
+        if (FindExecutable("zypper") is not null) return $"Install them with: sudo zypper install ntfs-3g chntpw util-linux";
+        if (FindExecutable("pacman") is not null) return $"Install them with: sudo pacman -S ntfs-3g chntpw util-linux";
+        if (FindExecutable("apk") is not null) return $"Install them with: doas apk add ntfs-3g chntpw util-linux";
+        return $"Install the missing tools ({tools}) using your distribution's package manager.";
     }
 }

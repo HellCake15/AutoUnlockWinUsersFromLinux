@@ -1,0 +1,15 @@
+
++---------------------------------------------------------------+
+|  _   _      _ _    ____      _        _ ____                  |
+| | | | | ___| | |  / ___|__ _| | _____/ | ___|                 |
+| | |_| |/ _ \ | | | |   / _` | |/ / _ \ |___ \                 |
+| |  _  |  __/ | | | |__| (_| |   <  __/ |___) |                |
+| |_| |_|\___|_|_|  \____\__,_|_|\_\___|_|____/                 |
+|                                                               |
+|   HellCake15  ::  Windows Password Unlock  (console live)     |
+|   github.com/HellCake15/AutoUnlockWinUsersFromLinux            |
++---------------------------------------------------------------+
+
+  Everything runs offline. Local Windows accounts only (SAM hive).
+  Type  hellcake15  for the menu,  help-live  for instructions.
+
